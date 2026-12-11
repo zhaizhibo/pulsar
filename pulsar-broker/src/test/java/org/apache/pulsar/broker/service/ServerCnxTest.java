@@ -4183,6 +4183,7 @@ public class ServerCnxTest {
         cursorMock = ownMock(mock(ManagedCursor.class));
         doReturn(new ArrayList<>()).when(ledgerMock).getCursors();
         doReturn(new ManagedLedgerConfig()).when(ledgerMock).getConfig();
+        doReturn(new CompletableFuture<>()).when(ledgerMock).whenFenced();
 
         // call openLedgerComplete with ledgerMock on ML factory asyncOpen
         doAnswer((Answer<Object>) invocationOnMock -> {

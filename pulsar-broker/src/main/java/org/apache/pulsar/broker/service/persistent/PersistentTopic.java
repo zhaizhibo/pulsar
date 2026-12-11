@@ -873,8 +873,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     log.warn().exception(e).log("Failed to stop serving the bundle that another broker took over");
                 }
             }
-            // If the managed ledger has been fenced, we cannot continue using it. We need to close and reopen
-            close();
+            closeAfterLedgerFenced();
             callback.completed(new TopicFencedException(exception.getMessage()), -1, -1);
             decrementPendingWriteOpsAndCheck();
         } else {
@@ -1201,7 +1200,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                             .attr("subscription", subscriptionName)
                             .exceptionMessage(ex)
                             .log("has been fenced. closing the topic");
-                    close();
+                    closeAfterLedgerFenced();
                 } else if (ex.getCause() instanceof BrokerServiceException.ConnectionClosedException) {
                     log.warn()
                             .attr("subscription", subscriptionName)
@@ -1312,8 +1311,7 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                 }
                 subscriptionFuture.completeExceptionally(new PersistenceException(exception));
                 if (exception instanceof ManagedLedgerFencedException) {
-                    // If the managed ledger has been fenced, we cannot continue using it. We need to close and reopen
-                    close();
+                    closeAfterLedgerFenced();
                 }
             }
         };
@@ -2024,6 +2022,11 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
         return close(true, closeWithoutWaitingClientDisconnect);
     }
 
+    /** Unload the fenced topic, reusing an ongoing close, delete or transfer. */
+    public CompletableFuture<Void> closeAfterLedgerFenced() {
+        return close(CloseTypes.notWaitDisconnectClients, true);
+    }
+
     private enum CloseTypes {
         transferring,
         notWaitDisconnectClients,
@@ -2040,8 +2043,6 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
     @Override
     public CompletableFuture<Void> close(
             boolean disconnectClients, boolean closeWithoutWaitingClientDisconnect) {
-        lock.writeLock().lock();
-        // Choose the close type.
         CloseTypes closeType;
         if (!disconnectClients) {
             closeType = CloseTypes.transferring;
@@ -2052,8 +2053,13 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
             // forcefully wants to close managed-ledger without waiting all resources to be closed.
             closeType = CloseTypes.waitDisconnectClients;
         }
+        return close(closeType, false);
+    }
+
+    private CompletableFuture<Void> close(CloseTypes closeType, boolean fromLedgerFence) {
         /** Maybe there is a in-progress half closing task. see the section 2-b-1 of {@link CloseFutures}. **/
         CompletableFuture<Void> inProgressTransferCloseTask = null;
+        lock.writeLock().lock();
         try {
             if (managedLedgerDeleted) {
                 return retryDeleteCleanup();
@@ -2070,6 +2076,10 @@ public class PersistentTopic extends AbstractTopic implements Topic, AddEntryCal
                     return closeFutures.waitDisconnectClients;
                 }
                 if (transferring) {
+                    // Only the second phase of the bundle transfer should disconnect clients.
+                    if (fromLedgerFence) {
+                        return closeFutures.transferring;
+                    }
                     inProgressTransferCloseTask = closeFutures.transferring;
                 }
             }

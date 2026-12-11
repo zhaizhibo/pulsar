@@ -300,6 +300,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     @SuppressWarnings("unchecked")
     public void testCreateTopic() {
         final ManagedLedger ledgerMock = ownMock(mock(ManagedLedger.class));
+        doReturn(new CompletableFuture<>()).when(ledgerMock).whenFenced();
         doReturn(new ManagedLedgerConfig()).when(ledgerMock).getConfig();
         doReturn(new ArrayList<>()).when(ledgerMock).getCursors();
 
@@ -1699,6 +1700,7 @@ public class PersistentTopicTest extends MockedBookKeeperTestCase {
     @SuppressWarnings("unchecked")
     void setupMLAsyncCallbackMocks() {
         ledgerMock = ownMock(mock(ManagedLedger.class));
+        doReturn(new CompletableFuture<>()).when(ledgerMock).whenFenced();
         cursorMock = ownMock(mock(ManagedCursorImpl.class));
         doReturn(ledgerMock).when(cursorMock).getManagedLedger();
         doReturn(0L).when(ledgerMock).getNumberOfEntries(any());

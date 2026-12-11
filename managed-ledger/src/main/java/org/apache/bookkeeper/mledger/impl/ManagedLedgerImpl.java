@@ -407,6 +407,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     protected static final AtomicReferenceFieldUpdater<ManagedLedgerImpl, State> STATE_UPDATER =
             AtomicReferenceFieldUpdater.newUpdater(ManagedLedgerImpl.class, State.class, "state");
     protected volatile State state = null;
+    private final CompletableFuture<Void> fencedFuture = new CompletableFuture<>();
     private volatile boolean migrated = false;
     // Set when the factory abandons the initialization, so that it stops before its next step
     private volatile boolean initializationAbandoned = false;
@@ -6516,21 +6517,33 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
     }
 
+    @Override
+    public CompletableFuture<Void> whenFenced() {
+        return fencedFuture;
+    }
+
     @VisibleForTesting
-    public synchronized void setFenced() {
+    public void setFenced() {
         setFenced(new ManagedLedgerFencedException("ManagedLedger " + name + " is fenced"));
     }
 
-    private synchronized void setFenced(ManagedLedgerFencedException pendingAddsException) {
-        if (state == State.Closed) {
-            // Preserve the terminal state so late cursor recovery releases its local handle.
-            return;
-        }
-        log.info().log("Moving to Fenced state");
-        State prev = STATE_UPDATER.getAndSet(this, State.Fenced);
-        if (prev != State.Fenced) {
+    private void setFenced(ManagedLedgerFencedException pendingAddsException) {
+        synchronized (this) {
+            if (state == State.Closed) {
+                // Preserve the terminal state so late cursor recovery releases its local handle.
+                return;
+            }
+            log.info().log("Moving to Fenced state");
+            State prev = STATE_UPDATER.getAndSet(this, State.Fenced);
+            if (prev == State.Fenced) {
+                return;
+            }
             clearPendingAddEntries(pendingAddsException);
+            if (prev == State.FencedForDeletion) {
+                return;
+            }
         }
+        fencedFuture.complete(null);
     }
 
     synchronized void setFencedForDeletion() {
@@ -6543,7 +6556,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }
         if (prev != State.FencedForDeletion) {
             clearPendingAddEntries(new ManagedLedgerFencedException("ManagedLedger "
-                + name + " is fenced"));
+                + name + " is fenced for deletion"));
         }
     }
 

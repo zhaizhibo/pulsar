@@ -18,6 +18,7 @@
  */
 package org.apache.pulsar.broker.service;
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.pulsar.broker.loadbalance.extensions.channel.ServiceUnitStateTableViewImpl.TOPIC;
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_COORDINATOR_ASSIGN;
 import static org.apache.pulsar.common.naming.SystemTopicNames.TRANSACTION_COORDINATOR_LOG;
@@ -51,6 +52,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoopGroup;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -83,8 +85,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.Cleanup;
 import lombok.CustomLog;
+import org.apache.bookkeeper.client.BKException;
 import org.apache.bookkeeper.client.api.ReadHandle;
 import org.apache.bookkeeper.mledger.LedgerOffloader;
+import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
@@ -106,6 +110,8 @@ import org.apache.pulsar.broker.resources.PulsarResources;
 import org.apache.pulsar.broker.service.BrokerServiceException.PersistenceException;
 import org.apache.pulsar.broker.service.BrokerServiceException.ServiceUnitNotReadyException;
 import org.apache.pulsar.broker.service.PulsarMetadataEventSynchronizer.State;
+import org.apache.pulsar.broker.service.TopicEventsListener.EventStage;
+import org.apache.pulsar.broker.service.TopicEventsListener.TopicEvent;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentReplicator;
 import org.apache.pulsar.broker.service.nonpersistent.NonPersistentTopic;
 import org.apache.pulsar.broker.service.persistent.PersistentSubscription;
@@ -141,6 +147,7 @@ import org.apache.pulsar.client.impl.conf.ClientConfigurationData;
 import org.apache.pulsar.client.impl.metrics.InstrumentProvider;
 import org.apache.pulsar.common.api.proto.CommandLookupTopicResponse;
 import org.apache.pulsar.common.api.proto.CommandPartitionedTopicMetadataResponse;
+import org.apache.pulsar.common.api.proto.MessageMetadata;
 import org.apache.pulsar.common.naming.NamespaceBundle;
 import org.apache.pulsar.common.naming.NamespaceName;
 import org.apache.pulsar.common.naming.SystemTopicNames;
@@ -2970,6 +2977,197 @@ public class BrokerServiceTest extends BrokerTestBase {
 
         sync.closeAsync().get(10, TimeUnit.SECONDS);
         resetState();
+    }
+
+    @Test
+    public void testFenceAfterPolicyRefresh() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-after-policy-refresh";
+        admin.lookups().lookupTopic(name);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(name).get(10, SECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+        var initialConfig = ledger.getConfig();
+        topic.onLocalPoliciesUpdate().get(10, SECONDS);
+        assertThat(ledger.getConfig()).isNotSameAs(initialConfig);
+
+        CompletableFuture<Void> unloaded = watchUnload(broker, name);
+        ledger.setFenced();
+        assertTopicReloads(broker, topic, unloaded);
+    }
+
+    @Test
+    public void testFenceDuringTopicLoad() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-during-topic-load";
+        BrokerService broker = spy(pulsar.getBrokerService());
+        admin.lookups().lookupTopic(name);
+        CompletableFuture<PersistentTopic> initializing = new CompletableFuture<>();
+        CompletableFuture<Void> finishLoading = new CompletableFuture<>();
+        doAnswer(invocation -> new PersistentTopic(name, invocation.getArgument(1), broker) {
+            @Override
+            public CompletableFuture<Void> checkDeduplicationStatus() {
+                return super.checkDeduplicationStatus().thenCompose(__ -> {
+                    initializing.complete(this);
+                    return finishLoading;
+                });
+            }
+        }).doCallRealMethod().when(broker).newTopic(eq(name), any(ManagedLedger.class), eq(broker),
+                eq(PersistentTopic.class));
+
+        CompletableFuture<Topic> loading = broker.getOrCreateTopic(name);
+        CompletableFuture<Void> unloaded = watchUnload(broker, name);
+        PersistentTopic topic;
+        try {
+            topic = initializing.get(10, SECONDS);
+            assertThat(loading.isDone()).isFalse();
+            ((ManagedLedgerImpl) topic.getManagedLedger()).setFenced();
+            // Let any fence handling already queued on the topic worker run before publishing the topic.
+            broker.getTopicOrderedExecutor().chooseThread(name).submit(() -> { }).get(10, SECONDS);
+        } finally {
+            finishLoading.complete(null);
+        }
+        assertThat(loading.get(10, SECONDS)).isSameAs(topic);
+        assertTopicReloads(broker, topic, unloaded);
+    }
+
+    @Test
+    public void testFenceWithPendingProducerDisconnect() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-with-pending-disconnect";
+        admin.lookups().lookupTopic(name);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(name).get(10, SECONDS);
+        var producer = mock(org.apache.pulsar.broker.service.Producer.class);
+        CompletableFuture<Void> disconnect = new CompletableFuture<>();
+        when(producer.disconnect(any())).thenReturn(disconnect);
+        topic.getProducers().put("producer", producer);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+        CompletableFuture<Void> bookKeeperWrite = pulsarTestContext.getMockBookKeeper().promiseAfter(0);
+        ByteBuf message = Commands.serializeMetadataAndPayload(Commands.ChecksumType.None,
+                new MessageMetadata().setProducerName("producer").setSequenceId(0).setPublishTime(0),
+                Unpooled.EMPTY_BUFFER);
+        try {
+            CompletableFuture<Exception> publishResult = new CompletableFuture<>();
+            topic.publishMessage(message, (error, ledgerId, entryId) -> publishResult.complete(error));
+            CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, SECONDS);
+            assertThat(ledger.getPendingAddEntriesCount()).isEqualTo(1);
+
+            CompletableFuture<Void> unloaded = watchUnload(broker, name);
+            ledger.setFenced();
+            assertThat(publishResult.get(10, SECONDS))
+                    .isInstanceOf(BrokerServiceException.TopicFencedException.class);
+            assertTopicReloads(broker, topic, unloaded);
+            verify(producer).disconnect(any());
+        } finally {
+            bookKeeperWrite.completeExceptionally(new BKException.BKLedgerFencedException());
+            disconnect.complete(null);
+            topic.getProducers().remove("producer", producer);
+            message.release();
+        }
+    }
+
+    @Test
+    public void testLedgerFenceUnloadsTopicAlreadyFencedForWrites() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-after-write-failure";
+        admin.lookups().lookupTopic(name);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(name).get(10, SECONDS);
+        // A publish failure can fence the topic while it is still in the broker cache.
+        topic.isFenced = true;
+        CompletableFuture<Void> unloaded = watchUnload(broker, name);
+        ((ManagedLedgerImpl) topic.getManagedLedger()).setFenced();
+        assertTopicReloads(broker, topic, unloaded);
+    }
+
+    @Test
+    public void testFenceReusesInProgressClose() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-during-close";
+        admin.lookups().lookupTopic(name);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(name).get(10, SECONDS);
+        var producer = mock(org.apache.pulsar.broker.service.Producer.class);
+        CompletableFuture<Void> disconnect = new CompletableFuture<>();
+        when(producer.disconnect(any())).thenReturn(disconnect);
+        topic.getProducers().put("producer", producer);
+        CompletableFuture<Void> close;
+        try {
+            close = topic.close();
+            assertThat(close.isDone()).isFalse();
+            CompletableFuture<Void> closeWithoutWaiting = topic.close(true, true);
+            ((ManagedLedgerImpl) topic.getManagedLedger()).setFenced();
+            assertThat(topic.closeAfterLedgerFenced()).isSameAs(closeWithoutWaiting);
+            assertThat(closeWithoutWaiting.isDone()).isFalse();
+            verify(producer).disconnect(any());
+        } finally {
+            disconnect.complete(null);
+            topic.getProducers().remove("producer", producer);
+        }
+        close.get(10, SECONDS);
+    }
+
+    @Test
+    public void testFenceDuringTwoPhaseTransfer() throws Exception {
+        String name = "persistent://prop/ns-abc/fence-during-transfer";
+        admin.lookups().lookupTopic(name);
+        BrokerService broker = pulsar.getBrokerService();
+        PersistentTopic topic = (PersistentTopic) broker.getOrCreateTopic(name).get(10, SECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) topic.getManagedLedger();
+        PersistentSubscription subscription = mock(PersistentSubscription.class);
+        CompletableFuture<Void> releaseSubscription = new CompletableFuture<>();
+        when(subscription.close(false, Optional.empty())).thenReturn(releaseSubscription);
+        when(subscription.disconnect(any())).thenReturn(CompletableFuture.completedFuture(null));
+        topic.getSubscriptions().put("sub", subscription);
+        try {
+            CompletableFuture<Void> release = topic.close(false, true);
+            assertThat(topic.isTransferring()).isTrue();
+            assertThat(release.isDone()).isFalse();
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.LedgerOpened);
+            CompletableFuture<Void> inProgressTransfer = topic.close(false, true);
+            ledger.setFenced();
+            broker.getTopicOrderedExecutor().chooseThread(name).submit(() -> { }).get(10, SECONDS);
+            assertThat(topic.closeAfterLedgerFenced()).isSameAs(inProgressTransfer);
+            verify(subscription, never()).disconnect(any());
+            assertThat(broker.getTopicReference(name).orElseThrow()).isSameAs(topic);
+
+            releaseSubscription.complete(null);
+            release.get(10, SECONDS);
+            assertThat(broker.getTopicReference(name).orElseThrow()).isSameAs(topic);
+            CompletableFuture<Void> unloaded = watchUnload(broker, name);
+            topic.close(true, true).get(10, SECONDS);
+            verify(subscription).disconnect(any());
+            assertTopicReloads(broker, topic, unloaded);
+        } finally {
+            releaseSubscription.complete(null);
+            topic.getSubscriptions().remove("sub", subscription);
+        }
+    }
+
+    private CompletableFuture<Void> watchUnload(BrokerService broker, String name) {
+        CompletableFuture<Void> unloaded = new CompletableFuture<>();
+        TopicEventsListener listener = (topic, event, stage, error) -> {
+            if (topic.equals(name) && event == TopicEvent.UNLOAD && stage == EventStage.SUCCESS) {
+                unloaded.complete(null);
+            }
+        };
+        broker.addTopicEventListener(listener);
+        return unloaded.orTimeout(15, SECONDS).whenComplete((__, error) -> broker.removeTopicEventListener(listener));
+    }
+
+    private void assertTopicReloads(BrokerService broker, PersistentTopic fencedTopic,
+                                    CompletableFuture<Void> unloaded) throws Exception {
+        String name = fencedTopic.getName();
+        unloaded.get(10, SECONDS);
+        assertThat(broker.getTopicReference(name)).isEmpty();
+        // The first load validates the ownership lock and tells the client to redo its lookup.
+        assertThatThrownBy(() -> broker.getTopicIfExists(name).get(10, SECONDS))
+                .hasCauseInstanceOf(ServiceUnitNotReadyException.class);
+        admin.lookups().lookupTopic(name);
+        PersistentTopic reloaded = (PersistentTopic) broker.getTopicIfExists(name).get(10, SECONDS).orElseThrow();
+        try {
+            assertThat(reloaded).isNotSameAs(fencedTopic);
+            assertThat(reloaded.getManagedLedger()).isNotSameAs(fencedTopic.getManagedLedger());
+            assertThat(broker.getTopicReference(name).orElseThrow()).isSameAs(reloaded);
+        } finally {
+            reloaded.close().get(10, SECONDS);
+        }
     }
 
     @Test

@@ -530,6 +530,14 @@ public interface ManagedLedger {
     void asyncClose(CloseCallback callback, Object ctx);
 
     /**
+     * Returns a future that completes when this managed ledger is fenced by a metadata conflict or another writer.
+     * Closing a ledger or fencing it for deletion does not complete this future.
+     */
+    default CompletableFuture<Void> whenFenced() {
+        return new CompletableFuture<>();
+    }
+
+    /**
      * @return the managed ledger stats MBean
      */
     ManagedLedgerMXBean getStats();

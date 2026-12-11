@@ -1017,6 +1017,75 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         Assert.assertEquals(ledger.pendingAddEntries.size(), 0);
     }
 
+    @Test
+    public void testWhenFencedBeforeAndAfterFencing() throws Exception {
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("fenced");
+        AtomicInteger notificationCount = new AtomicInteger();
+        ledger.whenFenced().thenRun(notificationCount::incrementAndGet);
+        assertThat(notificationCount).hasValue(0);
+
+        ledger.setFenced();
+        ledger.setFenced();
+        assertThat(notificationCount).hasValue(1);
+        assertThat(ledger.whenFenced()).isCompletedWithValue(null);
+    }
+
+    @Test(timeOut = 30000)
+    public void testBadVersionFailsPendingWritesBeforeFencingNotification() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1);
+        config.setMinimumRolloverTime(0, TimeUnit.SECONDS);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("pending-writes-on-bad-version", config);
+        AddEntryCallback callback = mock(AddEntryCallback.class);
+        Runnable onFenced = mock(Runnable.class);
+        ledger.whenFenced().thenRun(onFenced);
+
+        // Hold the first write in BookKeeper. The second must wait for rollover.
+        CompletableFuture<Void> firstWrite = bkc.promiseAfter(0);
+        try {
+            ledger.asyncAddEntry("first".getBytes(UTF_8), callback, "first");
+            ledger.asyncAddEntry("second".getBytes(UTF_8), callback, "second");
+            Awaitility.await().until(() -> ledger.getPendingAddEntriesCount() == 2);
+
+            String path = "/managed-ledgers/" + ledger.getName();
+            var stored = metadataStore.get(path).get().orElseThrow();
+            metadataStore.put(path, stored.getValue(), Optional.of(stored.getStat().getVersion())).get();
+            assertThatThrownBy(() -> ledger.setProperty("key", "value"))
+                    .isInstanceOf(ManagedLedgerException.BadVersionException.class);
+
+            var order = Mockito.inOrder(callback, onFenced);
+            order.verify(callback).addFailed(any(ManagedLedgerFencedException.class), eq("first"));
+            order.verify(callback).addFailed(any(ManagedLedgerFencedException.class), eq("second"));
+            order.verify(onFenced).run();
+            Mockito.verifyNoMoreInteractions(callback, onFenced);
+            assertThat(ledger.getPendingAddEntriesCount()).isZero();
+            assertThatThrownBy(() -> ledger.addEntry("third".getBytes(UTF_8)))
+                    .isInstanceOf(ManagedLedgerFencedException.class);
+        } finally {
+            firstWrite.completeExceptionally(new BKException.BKWriteException());
+        }
+
+        ManagedLedger reopened = factory.open(ledger.getName());
+        assertThat(reopened.getNumberOfEntries()).isZero();
+        assertThat(reopened.addEntry("next".getBytes(UTF_8)).getEntryId()).isZero();
+        reopened.close();
+    }
+
+    @Test
+    public void testCloseAndDeleteDoNotSignalFencing() throws Exception {
+        ManagedLedgerImpl closed = (ManagedLedgerImpl) factory.open("closed");
+        CompletableFuture<Void> closedSignal = closed.whenFenced();
+        closed.close();
+        closed.setFenced(); // A metadata write fails after close.
+        assertThat(closedSignal).isNotDone();
+        assertThat(closed.getState()).isEqualTo(ManagedLedgerImpl.State.Closed);
+
+        ManagedLedgerImpl deleted = (ManagedLedgerImpl) factory.open("deleted");
+        CompletableFuture<Void> deletedSignal = deleted.whenFenced();
+        deleted.delete();
+        deleted.setFenced(); // A metadata write fails after deletion.
+        assertThat(deletedSignal).isNotDone();
+    }
+
     @Test(timeOut = 20000)
     public void testFencedManagedLedgerAfterAdd() throws Exception {
         @Cleanup("shutdown")

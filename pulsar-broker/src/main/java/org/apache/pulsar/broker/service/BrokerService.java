@@ -2645,6 +2645,7 @@ public class BrokerService implements Closeable {
                                                     persistentTopic.checkDeduplicationStatus()))
                                             .thenRun(() -> {
                                                 final var latency = context.getSnapshot();
+                                                CompletableFuture<Void> ledgerFenced = ledger.whenFenced();
                                                 if (!topicFuture.complete(Optional.of(persistentTopic))) {
                                                     // Check create persistent topic timeout.
                                                     if (topicFuture.isCompletedExceptionally()) {
@@ -2675,7 +2676,8 @@ public class BrokerService implements Closeable {
                                                         });
                                                     });
                                                 } else {
-                                                    addTopicToStatsMaps(topicName, persistentTopic);
+                                                    registerLoadedPersistentTopic(topicName, persistentTopic,
+                                                            ledgerFenced);
                                                 }
                                             })
                                             .exceptionally((ex) -> {
@@ -2732,6 +2734,26 @@ public class BrokerService implements Closeable {
             failTopicFuture(topic, topicFuture, exception);
             return null;
         });
+    }
+
+    private void registerLoadedPersistentTopic(TopicName topicName, PersistentTopic topic,
+                                              CompletableFuture<Void> ledgerFenced) {
+        String name = topic.getName();
+        addTopicToStatsMaps(topicName, topic)
+                .thenCompose(__ -> ledgerFenced)
+                .thenComposeAsync(__ -> {
+                    if (getTopicReference(name).orElse(null) != topic) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+                    requireFreshOwnershipBeforeTopicReadmission(topic);
+                    log.warn().attr("topic", name).log("Managed ledger was fenced");
+                    return topic.closeAfterLedgerFenced();
+                }, topicOrderedExecutor.chooseThread(name))
+                .exceptionally(ex -> {
+                    log.warn().attr("topic", name).exception(ex)
+                            .log("Failed to close topic after its managed ledger was fenced");
+                    return null;
+                });
     }
 
     private CompletableFuture<Void> checkTopicAlreadyMigrated(TopicName topicName) {
@@ -2995,8 +3017,8 @@ public class BrokerService implements Closeable {
         });
     }
 
-    private void addTopicToStatsMaps(TopicName topicName, Topic topic) {
-        pulsar.getNamespaceService().getBundleAsync(topicName)
+    private CompletableFuture<Void> addTopicToStatsMaps(TopicName topicName, Topic topic) {
+        return pulsar.getNamespaceService().getBundleAsync(topicName)
                 .thenAccept(namespaceBundle -> {
                     if (namespaceBundle != null) {
                         synchronized (multiLayerTopicsMap) {
